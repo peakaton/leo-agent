@@ -34,7 +34,7 @@ from leo.integrations.speech import (
     build_provider,
     truncate_text,
 )
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import speech_tools
 from leo.tools.executor import ToolExecutorImpl
 from leo.tools.registry import ToolRegistry
@@ -259,14 +259,16 @@ async def test_tool_permission_denial_blocks_the_write(tool_env, tmp_path):
     assert not target.exists()
 
 
-async def test_tool_path_escape_is_denied(tool_env, tmp_path):
+async def test_tool_path_escape_asks_for_approval(tool_env, tmp_path):
+    # A path outside the confined roots asks the owner with a card naming
+    # the path instead of failing silently; nothing is written unapproved.
     outside = tmp_path.parent / "outside.wav"
-    result = await tool_env.executor.execute(
-        ToolCall(name="text_to_speech", arguments={"text": "hello", "path": str(outside)})
-    )
-    assert result.success is False
-    assert result.decision == "denied"
-    assert "outside allowed roots" in result.error.lower()
+    with pytest.raises(ApprovalRequired) as asked:
+        await tool_env.executor.execute(
+            ToolCall(name="text_to_speech", arguments={"text": "hello", "path": str(outside)})
+        )
+    assert "outside allowed roots" in asked.value.reason.lower()
+    assert str(outside) in asked.value.reason
     assert not outside.exists()
 
 

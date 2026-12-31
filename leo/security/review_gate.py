@@ -819,12 +819,13 @@ async def review_permission_decision(
     """
     # A HIGH call that was allowed without an approval, outside yolo mode, was
     # covered by a grant or an earlier review: the human already answered.
-    # An outside-roots path the owner admitted (verified approval, approval
-    # mode off) is prior authority too, so the
-    # static outside-roots ask does not open a second card in yolo mode.
+    # An outside-roots call the owner configured to run without a card
+    # (approval mode off, high-risk approvals disabled, or a verified
+    # approval) is likewise already answered; the static outside-roots ask
+    # must not open the card the owner switched off.
     prior_authority = bool(
         decision.verified_approval
-        or getattr(decision, "outside_roots_admitted", False)
+        or getattr(decision, "confinement_waived", False)
         or (
             decision.allowed
             and not decision.requires_approval

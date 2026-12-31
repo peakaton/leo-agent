@@ -531,13 +531,19 @@ async def test_computer_permission_denial_and_approval():
         permissions, runner=FakeRunner(), platform="darwin", dry_run=False,
         capabilities=set(ACTION_CAPABILITIES.values()), tool_executor=FakeExecutor(),
     )
-    with pytest.raises(ComputerPermissionDenied, match="path outside allowed roots"):
+    # A screenshot path outside the confined roots asks the owner with a
+    # card naming the path instead of a silent denial; it does not run
+    # unapproved, and the card is a real pending approval.
+    with pytest.raises(ComputerPermissionDenied, match="path outside allowed roots") as shot:
         await operator.screenshot("/etc/passwd")
+    assert shot.value.decision.approval_id
+    assert shot.value.decision.requires_approval
     with pytest.raises(ComputerPermissionDenied) as denied:
         await operator.file_delete(Path.cwd() / "important.txt")
     assert denied.value.decision.approval_id
     approvals = await permissions.pending_approvals()
-    assert len(approvals) == 1 and approvals[0]["action"] == "file.delete"
+    assert len(approvals) == 2
+    assert {row["action"] for row in approvals} == {"computer.screenshot", "file.delete"}
 
 
 async def test_computer_unsupported_off_macos():

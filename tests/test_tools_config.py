@@ -503,6 +503,9 @@ async def test_invalid_arguments_never_reach_handler(env):
 
 
 async def test_config_path_outside_allowed_roots_asks(env, tmp_path):
+    # The fixture disables high-risk approvals (the owner's no-card choice);
+    # re-enable them so the outside path asks with a card.
+    env[4].permissions.settings.security.high_risk_requires_approval = True
     outside = tmp_path.parent / "outside-config-dir" / "config.yaml"
     with pytest.raises(ApprovalRequired) as asked:
         await run(env, "config_get", {"key": "server.port", "config_path": str(outside)})

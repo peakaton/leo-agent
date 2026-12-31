@@ -1084,35 +1084,40 @@ class ToolExecutorImpl:
                 else:
                     resource = self._resource_for(registration, call)
                     # A call can carry several path operands (copy source and
-                    # destination); every operand outside the configured
-                    # roots must be named on the approval card, and the
-                    # first one is the resource the approval binds to.
+                    # destination). Collect every violating operand: the
+                    # first outside operand is the resource the approval
+                    # binds to, and the card names all of them so the owner
+                    # sees every outside path being admitted. A malformed
+                    # operand (NUL, unresolvable) stays a hard denial and
+                    # outranks the outside-roots ask.
                     outside_operands: list[str] = []
-                    malformed_operand: str | None = None
+                    hard_violation: str | None = None
                     for _key in _RESOURCE_KEYS:
                         _value = call.arguments.get(_key)
                         if isinstance(_value, (str, Path)) and str(_value).strip():
                             _candidate = str(Path(str(_value)).expanduser())
                             _violation = self.permissions._path_violation(_candidate)
-                            if _violation and _violation.startswith(
-                                "path outside allowed roots"
-                            ):
-                                outside_operands.append(_candidate)
-                            elif _violation and malformed_operand is None:
-                                malformed_operand = _candidate
-                    _resource_violation = (
-                        self.permissions._path_violation(str(resource)) if resource else None
-                    )
-                    if (
-                        _resource_violation
-                        and _resource_violation.startswith("path outside allowed roots")
-                        and str(resource) not in outside_operands
+                            if not _violation:
+                                continue
+                            if _violation.startswith("path outside allowed roots"):
+                                _resolved = Path(_candidate)
+                                if not _resolved.is_absolute():
+                                    _resolved = self.settings.root / _resolved
+                                _resolved_text = str(_resolved.resolve())
+                                if _resolved_text not in outside_operands:
+                                    outside_operands.append(_resolved_text)
+                                if resource is None or not self.permissions._path_violation(
+                                    str(resource)
+                                ):
+                                    resource = _candidate
+                            elif hard_violation is None:
+                                hard_violation = _candidate
+                    if hard_violation is not None:
+                        resource = hard_violation
+                    elif outside_operands and (
+                        resource is None
+                        or not self.permissions._path_violation(str(resource))
                     ):
-                        outside_operands.append(str(resource))
-                    if malformed_operand is not None:
-                        # Malformed paths stay hard-denied, never carded.
-                        resource = malformed_operand
-                    elif outside_operands:
                         resource = outside_operands[0]
                     # A shell command without an explicit cwd runs in the
                     # checkout, so the checkout is its workspace resource. That
@@ -1267,31 +1272,24 @@ class ToolExecutorImpl:
                         ctx = self._context(call, task_key, dry_run=bool(call.dry_run))
                         if (
                             permission_decision.verified_approval
-                            or getattr(
-                                permission_decision, "outside_roots_admitted", False
-                            )
+                            or getattr(permission_decision, "confinement_waived", False)
                         ):
-                            # The owner admitted this exact call, including any
-                            # path operand outside the configured roots: a
-                            # verified approval or approval mode off. Admit those
-                            # operands for this one dispatch only; the exact
-                            # arguments are what was admitted, nothing wider.
-                            approved_paths = [
+                            # The owner approved this exact call, or configured
+                            # no-card operation (approval mode off, high-risk
+                            # approvals disabled), including any path operand
+                            # outside the configured roots. Admit those
+                            # operands for this one dispatch only; a verified
+                            # approval's digest binds the exact arguments, so
+                            # nothing wider than what was approved can run.
+                            approved_paths = list(outside_operands)
+                            approved_paths.extend(
                                 str(value) for value in call.arguments.values()
                                 if isinstance(value, (str, Path))
                                 and str(value).strip()
                                 and "\x00" not in str(value)
                                 and (str(value).startswith(("/", "~"))
                                      or Path(str(value)).is_absolute())
-                            ]
-                            # Relative outside operands resolve against the
-                            # settings root, the same anchor the permission
-                            # check used.
-                            for operand in outside_operands:
-                                candidate = Path(operand).expanduser()
-                                if not candidate.is_absolute():
-                                    candidate = self.settings.root / candidate
-                                approved_paths.append(str(candidate.resolve()))
+                            )
                             if resource:
                                 approved_paths.append(str(resource))
                             if approved_paths:

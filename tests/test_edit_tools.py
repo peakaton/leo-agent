@@ -17,7 +17,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import RiskLevel, ToolCall
 from leo.events import EventBus
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, edit_tools
 
 TOOL_NAMES = ["write_file", "patch"]
@@ -96,14 +96,21 @@ async def test_overwrite_false_refuses_without_touching_the_file(env) -> None:
     assert target.read_text() == "original", "a refused write must not change content"
 
 
-async def test_write_outside_the_allowed_roots_is_denied(env) -> None:
+async def test_write_outside_the_allowed_roots_asks_for_approval(env) -> None:
+    # Outside the confined roots the owner gets a card naming the path; the
+    # write must not happen before they answer. (The fixture disables
+    # high-risk approvals for the other edit tests, so re-enable them here:
+    # with approvals disabled the owner has chosen no-card operation.)
+    env.settings.security.high_risk_requires_approval = True
     outside = env.tmp_path.parent / "escape.txt"
     if outside.exists():
         outside.unlink()
 
-    result = await _run(env, "write_file", {"path": str(outside), "content": "nope"})
+    with pytest.raises(ApprovalRequired) as asked:
+        await _run(env, "write_file", {"path": str(outside), "content": "nope"})
 
-    assert result.success is False
+    assert "outside allowed roots" in asked.value.reason
+    assert str(outside) in asked.value.reason
     assert not outside.exists()
 
 

@@ -446,10 +446,13 @@ class Decision(BaseRecord):
     approval_id: str | None = None
     # True only when the supplied approval was verified for this exact action.
     verified_approval: bool = False
-    # True when a path outside the configured roots was admitted for this one
-    # call by the owner: a verified approval or approval mode off. Never set by a model auto-review, so the
-    # executor may pass one-call roots to the handler only on this flag.
-    outside_roots_admitted: bool = False
+    # True when a path outside the configured roots was allowed without a
+    # card by the owner's own configuration: a verified approval for this
+    # exact call, approval mode off, or high-risk approvals disabled. A
+    # model auto-review or a standing grant never sets this, so confinement
+    # is only waived where the owner already chose no-card operation. The
+    # executor uses it to admit the outside operands for this one dispatch.
+    confinement_waived: bool = False
 
 
 class ChatMessage(BaseRecord):

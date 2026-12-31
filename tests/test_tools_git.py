@@ -19,7 +19,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import RiskLevel, ToolCall
 from leo.events import EventBus
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry
 from leo.tools import git_tools
 
@@ -150,7 +150,10 @@ async def test_destructive_flags_and_subcommands_are_rejected(env) -> None:
         await git_tools.git_status({"path": "-c core.hooksPath=/tmp"}, ctx)
 
 
-async def test_path_escapes_and_symlinks_are_denied(env) -> None:
+async def test_path_escapes_and_symlinks_ask_for_approval(env) -> None:
+    # Paths outside the confined roots (including through a symlink) ask
+    # the owner with a card naming the path; the git handler never runs
+    # before they answer.
     outside = env.root.parent / "outside.txt"
     outside.write_text("not in the workspace\n", encoding="utf-8")
     cases = (
@@ -160,15 +163,15 @@ async def test_path_escapes_and_symlinks_are_denied(env) -> None:
         ("git_show", {"revision": "HEAD", "path": str(outside)}),
     )
     for name, arguments in cases:
-        result = await _call(env, name, arguments)
-        assert not result.success
-        assert result.decision == "denied"
-        assert "outside" in result.error.lower()
+        with pytest.raises(ApprovalRequired) as asked:
+            await _call(env, name, arguments)
+        assert "outside" in asked.value.reason.lower()
 
     link = env.root / "escape-link"
     link.symlink_to(outside)
-    escaped = await _call(env, "git_status", {"path": "escape-link"})
-    assert not escaped.success and escaped.decision == "denied"
+    with pytest.raises(ApprovalRequired) as escaped:
+        await _call(env, "git_status", {"path": "escape-link"})
+    assert "outside" in escaped.value.reason.lower()
 
 
 async def test_output_is_bounded_and_timeout_is_declared(env, monkeypatch) -> None:

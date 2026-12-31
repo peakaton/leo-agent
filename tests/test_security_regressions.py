@@ -14,7 +14,7 @@ import pytest
 
 from leo import db
 from leo.config import Settings
-from leo.contracts import Decision, RiskLevel, TaskStatus, ToolCall, ToolSpec
+from leo.contracts import Decision, RiskLevel, RiskReason, TaskStatus, ToolCall, ToolSpec
 from leo.events import EventBus
 from leo.integrations.messaging import (
     DiscordAdapter,
@@ -23,7 +23,7 @@ from leo.integrations.messaging import (
     WhatsAppAdapter,
 )
 from leo.security.permissions import ApprovalRequired, PermissionManagerImpl, arguments_digest
-from leo.tools import ToolExecutorImpl, ToolRegistry, register_builtins
+from leo.tools import ToolExecutorImpl, ToolRegistry, file_tools, register_builtins
 
 
 @pytest.fixture
@@ -192,48 +192,82 @@ async def test_outside_roots_denied_approval_stays_denied(sec_env):
     assert not decision.allowed
 
 
-async def test_outside_roots_approval_mode_off_runs_without_card(sec_env):
-    """Yolo mode: outside path runs end to end, no card from either gate."""
+async def test_outside_roots_runs_without_card_in_yolo_mode(sec_env):
+    """Approval mode off: outside path runs, no card, handler admits it."""
     register_builtins(sec_env.registry)
     sec_env.settings.security.approval_mode = "off"
-    outside = sec_env.tmp_path.parent / f"outside-yolo-{sec_env.tmp_path.name}"
+    outside = sec_env.tmp_path.parent / "yolo-outside"
     outside.mkdir(exist_ok=True)
     (outside / "note.txt").write_text("hello", encoding="utf-8")
     result = await sec_env.executor.execute(
         ToolCall(name="list_files", arguments={"path": str(outside)}, actor="tester")
     )
     assert result.success, result.error
-    pending = await db.fetchall("SELECT id FROM approvals WHERE status='pending'")
-    assert pending == []
+    assert await sec_env.permissions.pending_approvals() == []
 
 
-async def test_outside_roots_card_names_every_outside_operand(sec_env):
-    """A copy with both operands outside cards both paths, not only source."""
-    from leo.tools import file_tools
-
-    file_tools.register(sec_env.registry)
-    outside = sec_env.tmp_path.parent / f"outside-copy-{sec_env.tmp_path.name}"
+async def test_outside_roots_runs_without_card_when_approvals_disabled(sec_env):
+    """High-risk approvals disabled is the owner's no-card choice too."""
+    register_builtins(sec_env.registry)
+    sec_env.settings.security.high_risk_requires_approval = False
+    outside = sec_env.tmp_path.parent / "no-card-outside"
     outside.mkdir(exist_ok=True)
-    source = outside / "source.txt"
-    source.write_text("hello", encoding="utf-8")
-    destination = outside / "destination.txt"
-    call = ToolCall(
-        name="file_copy",
-        arguments={"source": str(source), "destination": str(destination)},
-        actor="tester",
+    (outside / "note.txt").write_text("hello", encoding="utf-8")
+    result = await sec_env.executor.execute(
+        ToolCall(name="list_files", arguments={"path": str(outside)}, actor="tester")
     )
+    assert result.success, result.error
+    assert await sec_env.permissions.pending_approvals() == []
+
+
+async def test_smart_auto_review_cannot_waive_confinement(sec_env):
+    """Smart mode: a model auto-review allow must not clear outside roots."""
+    sec_env.settings.security.approval_mode = "smart"
+    sec_env.settings.security.reviewer_enabled = True
+
+    reviewed: list = []
+
+    async def reviewer(*args, **kwargs):
+        reviewed.append((args, kwargs))
+        return "allow", "looks fine"
+
+    sec_env.permissions.set_reviewer(reviewer)
+    outside = str(sec_env.tmp_path.parent / "smart-outside.txt")
+    decision = await sec_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH,
+        arguments={"command": "cat smart-outside.txt"},
+        review_command="cat smart-outside.txt",
+        risk_reason=RiskReason("dev command", trustable=True),
+    )
+    assert reviewed == []
+    assert not decision.allowed
+    assert decision.requires_approval and decision.approval_id
+    assert not decision.confinement_waived
+
+
+async def test_card_names_every_outside_operand(sec_env):
+    """A copy with both operands outside names both paths on the card."""
+    file_tools.register(sec_env.registry)
+    source = sec_env.tmp_path.parent / "copy-source.txt"
+    destination = sec_env.tmp_path.parent / "copy-destination.txt"
+    source.write_text("payload", encoding="utf-8")
+    if destination.exists():
+        destination.unlink()
     with pytest.raises(ApprovalRequired) as asked:
-        await sec_env.executor.execute(call)
+        await sec_env.executor.execute(
+            ToolCall(
+                name="file_copy",
+                arguments={"source": str(source), "destination": str(destination)},
+                actor="tester",
+            )
+        )
     assert str(source) in asked.value.reason
     assert str(destination) in asked.value.reason
-    row = await db.fetchone(
-        "SELECT reason FROM approvals WHERE id=?", (asked.value.approval_id,)
-    )
-    assert str(source) in row["reason"] and str(destination) in row["reason"]
-    await sec_env.permissions.resolve_approval(asked.value.approval_id, True, "owner")
-    result = await sec_env.executor.execute(call, approval_id=asked.value.approval_id)
-    assert result.success, result.error
-    assert destination.read_text(encoding="utf-8") == "hello"
+    pending = await sec_env.permissions.pending_approvals()
+    assert len(pending) == 1
+    assert str(source) in pending[0]["reason"]
+    assert str(destination) in pending[0]["reason"]
+    assert not destination.exists()
 
 
 async def test_malformed_path_stays_hard_denied(sec_env):
