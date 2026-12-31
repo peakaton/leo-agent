@@ -378,8 +378,106 @@ async def test_policy_cannot_widen_the_workspace_floor(policy_env):
     decision = await policy_env.permissions.authorize(
         "alice", "tool:write_file", str(outside), RiskLevel.MEDIUM
     )
+    # An allow row must not lower the outside-roots ask below a card.
     assert not decision.allowed
+    assert decision.requires_approval
+    assert decision.approval_id
+    assert not decision.confinement_waived
     assert "outside allowed roots" in decision.reason
+
+
+async def test_block_applies_to_outside_roots_without_a_card(policy_env):
+    """Approval mode off runs outside paths, but not past an operator block."""
+    policy_env.settings.security.approval_mode = "off"
+    await action_policy.set_policy("shell", "block", actor="tester")
+    outside = str(policy_env.tmp_path.parent / "outside.txt")
+    decision = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH,
+        arguments={"command": "cat outside.txt"},
+    )
+    assert not decision.allowed
+    assert not decision.requires_approval
+    assert decision.approval_id is None
+    assert not decision.confinement_waived
+    assert "action policy" in decision.reason
+    assert await policy_env.permissions.pending_approvals() == []
+
+    # High-risk approvals disabled is the other no-card mode; same result.
+    policy_env.settings.security.approval_mode = "manual"
+    policy_env.settings.security.high_risk_requires_approval = False
+    decision = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH,
+        arguments={"command": "cat outside.txt"},
+    )
+    assert not decision.allowed
+    assert not decision.confinement_waived
+    assert await policy_env.permissions.pending_approvals() == []
+
+
+async def test_block_wins_over_an_approved_outside_roots_card(policy_env):
+    """A card approved before the block row exists cannot run the call."""
+    outside = str(policy_env.tmp_path.parent / "outside.txt")
+    arguments = {"command": "cat outside.txt"}
+    pending = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH, arguments=arguments
+    )
+    assert pending.requires_approval and pending.approval_id
+    await policy_env.permissions.resolve_approval(
+        pending.approval_id, True, "approver"
+    )
+    await action_policy.set_policy("shell", "block", actor="tester")
+    for _ in range(2):  # the approved card stays unusable while blocked
+        retry = await policy_env.permissions.authorize(
+            "alice", "tool:shell", outside, RiskLevel.HIGH,
+            approval_id=pending.approval_id, arguments=arguments,
+        )
+        assert not retry.allowed
+        assert not retry.requires_approval
+        assert not retry.confinement_waived
+        assert "action policy" in retry.reason
+    assert await policy_env.permissions.pending_approvals() == []
+
+
+async def test_ask_outside_roots_uses_the_one_card(policy_env):
+    """An ask row is satisfied by the outside-roots card, even in yolo mode."""
+    policy_env.settings.security.approval_mode = "off"
+    await action_policy.set_policy("shell", "ask", actor="tester")
+    outside = str(policy_env.tmp_path.parent / "outside.txt")
+    arguments = {"command": "cat outside.txt"}
+    pending = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH, arguments=arguments
+    )
+    assert not pending.allowed
+    assert pending.requires_approval and pending.approval_id
+    assert "outside allowed roots" in pending.reason
+    assert len(await policy_env.permissions.pending_approvals()) == 1
+
+    await policy_env.permissions.resolve_approval(
+        pending.approval_id, True, "approver"
+    )
+    retry = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH,
+        approval_id=pending.approval_id, arguments=arguments,
+    )
+    assert retry.allowed
+    assert retry.confinement_waived
+    assert await policy_env.permissions.pending_approvals() == []
+
+
+async def test_preapprove_mints_no_grant_outside_roots(policy_env):
+    """Preapprove cannot waive confinement: the outside card still queues."""
+    await action_policy.set_policy("shell", "preapprove", actor="tester")
+    outside = str(policy_env.tmp_path.parent / "outside.txt")
+    decision = await policy_env.permissions.authorize(
+        "alice", "tool:shell", outside, RiskLevel.HIGH,
+        arguments={"command": "cat outside.txt"},
+        risk_reason=RiskReason("trusted dev command", trustable=True),
+        command_preview="cat outside.txt",
+    )
+    assert not decision.allowed
+    assert decision.requires_approval and decision.approval_id
+    assert not decision.confinement_waived
+    assert await db.fetchall("SELECT id FROM approval_grants") == []
 
 
 # -- durable rows and audit ----------------------------------------------

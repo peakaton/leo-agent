@@ -22,7 +22,12 @@ never loosen, an earlier one:
    disabled the HIGH gate (``approval_mode: off``,
    ``high_risk_requires_approval: false``) keeps its effect.
 2. **Path floors.** A resource outside the allowed workspace roots is
-   ``block``. No policy row can widen a workspace restriction.
+   ``block`` when passed as ``path_violation``. When the caller instead
+   handles the outside-roots path as its own approval ask
+   (``outside_roots`` in the context), the row is still consulted: ``block``
+   denies and ``ask`` requires the card, while ``allow``/``preapprove`` can
+   never waive confinement or mint a grant for that call. No policy row can
+   widen a workspace restriction.
 3. **``block`` denies.** An operator ``block`` row denies the action even when
    a verified approval or a live grant exists.
 4. **``preapprove`` mints a bounded grant.** It reuses the existing
@@ -50,8 +55,9 @@ Fail-closed notes
 * ``preapprove`` needs an explicit delegation flag from the classifier. A HIGH
   reason is always tagged untrustable, so the policy layer cannot use a grant
   where the ordinary grant path would refuse one.
-* A policy row is consulted only after the path floor, so it can never turn an
-  out-of-workspace resource into an allowed one.
+* A policy row can never turn an out-of-workspace resource into an allowed
+  one: the path floor blocks it, or the caller's outside-roots ask stands and
+  only a ``block``/``ask`` row can tighten it.
 """
 
 from __future__ import annotations
@@ -469,6 +475,13 @@ async def _preapprove(
         return outcome("ask", "hardline floor: preapprove cannot cover this action class")
     if context.get("grant_covered") or context.get("verified_approval"):
         return outcome("allow", "a valid approval or grant already covers this call")
+    if context.get("outside_roots"):
+        # Confinement is the owner's per-call call: a preapprove row must not
+        # mint a grant that waives it for a path outside the allowed roots.
+        # The caller keeps its outside-roots ask (or its no-card mode).
+        return outcome(
+            "ask", "preapprove cannot waive confinement outside the allowed roots"
+        )
     if risk is None:
         return outcome("ask", "preapprove needs a classified risk")
     if risk is not RiskLevel.HIGH:
@@ -517,9 +530,12 @@ async def evaluate(
     ``settings`` (needed for the command floor), ``command`` (shell text),
     ``risk_reason``/``risk_trustable`` (the classifier's delegation flag),
     ``grant_covered`` / ``verified_approval`` (an existing authority already
-    covers the call), ``path_violation``, ``permissions`` (the grants service,
-    required for a ``preapprove`` mint), ``actor``, ``grant_action`` (the action
-    name stored on a grant, e.g. ``tool:shell``), ``arguments_digest``,
+    covers the call), ``path_violation`` (the workspace-floor block),
+    ``outside_roots`` (the caller asks about the outside path itself, so rows
+    may only tighten and ``preapprove`` mints nothing), ``permissions`` (the
+    grants service, required for a ``preapprove`` mint), ``actor``,
+    ``grant_action`` (the action name stored on a grant, e.g. ``tool:shell``),
+    ``arguments_digest``,
     ``approvals_required`` and ``approval_mode`` (the operator's HIGH-risk gate
     settings the floor respects).
     """

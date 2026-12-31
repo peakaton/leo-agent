@@ -518,8 +518,12 @@ class PermissionManagerImpl:
         # one: a block is final, an ask forces an approval at any tier, and an
         # allow/preapprove can never clear HIGH without a verified approval or
         # a live grant. The precedence contract lives in leo/security/policy.py.
+        # An outside-roots call is evaluated too: it can run (approved card,
+        # approval mode off, approvals disabled), so skipping the policy layer
+        # would let an outside path switch off an operator block. Malformed
+        # paths stay hard-denied above and never reach the policy layer.
         policy_asks = False
-        if not violation:
+        if not violation or outside_roots:
             from . import policy as action_policy
 
             classify_action = getattr(
@@ -540,7 +544,12 @@ class PermissionManagerImpl:
                     "risk_reason": risk_reason_value,
                     "grant_covered": grant_applied,
                     "verified_approval": verified_approval,
-                    "path_violation": violation,
+                    # The outside-roots floor is an ask handled here, not the
+                    # policy layer's workspace-floor block: pass it as its own
+                    # flag so block/ask rows still apply while allow and
+                    # preapprove cannot waive confinement.
+                    "path_violation": None if outside_roots else violation,
+                    "outside_roots": outside_roots,
                     "command": grant_command,
                     "permissions": self,
                     "approval_mode": self.settings.security.approval_mode,
@@ -548,7 +557,23 @@ class PermissionManagerImpl:
                 },
             ) if callable(evaluate_action_policy) else None
             if policy is not None and policy.decision == "block":
+                # Final even for an outside-roots call: it outranks a verified
+                # approval, approval mode off and approvals disabled, and no
+                # card is created below because the call is no longer allowed.
                 allowed, reason = False, f"action policy: {policy.reason}"
+            elif outside_roots:
+                # Only an explicit ask row tightens the outside-roots baseline,
+                # and the one card created below satisfies both asks (it still
+                # queues in the no-card modes, as an ask row does inside the
+                # roots). Allow/preapprove/default leave the baseline alone:
+                # the card in normal mode, the owner's no-card choice otherwise,
+                # and never a minted grant (evaluate mints none outside roots).
+                if (
+                    policy is not None
+                    and getattr(policy, "rule", None) == "ask"
+                    and allowed
+                ):
+                    policy_asks = not verified_approval and not grant_applied
             elif policy is not None and policy.decision == "ask" and allowed:
                 policy_asks = not verified_approval and not grant_applied
                 if policy_asks:
