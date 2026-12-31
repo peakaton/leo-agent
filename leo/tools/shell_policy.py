@@ -2511,13 +2511,26 @@ def _var_mutate_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
             flags_done = True
             continue
         if not flags_done and len(arg) > 1 and arg[0] in "-+" and arg[1:].isalpha():
-            if "f" in arg[1:] or "n" in arg[1:] and name in {"declare", "typeset", "local"}:
+            if name != "unset" and (
+                "f" in arg[1:]
+                or "n" in arg[1:] and name in {"declare", "typeset", "local"}
+            ):
                 return (
                     RiskLevel.HIGH,
                     f"{name} {arg} exports a function or creates a nameref",
                 )
             continue
         operands.append(arg)
+    if name == "unset":
+        # Removing a variable cannot inject anything, and bare `unset`
+        # lists nothing (unlike bare `export`): both are plain mutation.
+        for operand in operands:
+            if _VAR_ASSIGN_ARG.match(operand) is None or "=" in operand:
+                return (
+                    RiskLevel.HIGH,
+                    f"unset operand is not a variable name ({operand})",
+                )
+        return RiskLevel.MEDIUM, "unset removes a shell variable"
     if not operands:
         return (
             RiskLevel.HIGH,
@@ -2548,6 +2561,89 @@ def _dangerous_assignment(tokens: list[str]) -> str | None:
         if _is_dangerous_env_var(name):
             return name
     return None
+
+
+def _strip_env_options(
+    tokens: list[str],
+) -> tuple[list[str], tuple[RiskLevel, str] | None, bool]:
+    """Strip `env` options, leaving assignments and the inner command.
+
+    Returns ``(rest, tier, chdir)``: ``tier`` is set when an option shape
+    must ask outright (``-S`` splits a string into a command line, and an
+    option this parser does not know could hide an assignment behind its
+    argument), and ``chdir`` records ``-C``/``--chdir``, which moves where
+    the inner command runs.
+    """
+    rest = list(tokens)
+    chdir = False
+    while rest:
+        arg = rest[0]
+        if arg == "--":
+            rest.pop(0)
+            break
+        if arg in {"-i", "-", "--ignore-environment", "--null", "--debug"}:
+            rest.pop(0)
+            continue
+        if arg in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}:
+            chdir = chdir or arg in {"-C", "--chdir"}
+            rest.pop(0)
+            if rest:
+                rest.pop(0)
+            continue
+        if arg.startswith(("--unset=", "--chdir=", "--argv0=")):
+            chdir = chdir or arg.startswith("--chdir=")
+            rest.pop(0)
+            continue
+        if arg in {"-S", "--split-string"} or arg.startswith("--split-string="):
+            return rest, (
+                RiskLevel.HIGH,
+                "env -S splits a string into a command line",
+            ), chdir
+        if arg.startswith(
+            (
+                "--block-signal",
+                "--default-signal",
+                "--ignore-signal",
+                "--list-signal-handling",
+            )
+        ):
+            rest.pop(0)
+            continue
+        if len(arg) > 1 and arg[0] == "-" and arg[1] != "-":
+            # Short-option cluster: i/0/v take no argument; u/C/a take the
+            # rest of the cluster or the next token; S is handled above.
+            consumed_next = False
+            unknown = False
+            for index, char in enumerate(arg[1:], start=1):
+                if char in "i0v":
+                    continue
+                if char in "uCa":
+                    chdir = chdir or char == "C"
+                    consumed_next = index == len(arg) - 1
+                    break
+                if char == "S":
+                    return rest, (
+                        RiskLevel.HIGH,
+                        "env -S splits a string into a command line",
+                    ), chdir
+                unknown = True
+                break
+            if unknown:
+                return rest, (
+                    RiskLevel.HIGH,
+                    f"env option {arg} is not a recognised env option",
+                ), chdir
+            rest.pop(0)
+            if consumed_next and rest:
+                rest.pop(0)
+            continue
+        if arg.startswith("--"):
+            return rest, (
+                RiskLevel.HIGH,
+                f"env option {arg} is not a recognised env option",
+            ), chdir
+        break
+    return rest, None, chdir
 
 
 def _segment_tier(
@@ -2584,26 +2680,44 @@ def _segment_tier(
         return RiskLevel.LOW, "test is read-only"
     if tokens[0] in _LOOP_KEYWORDS:
         return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars)
-    if tokens[0] == "env":
-        tokens.pop(0)
-        while tokens and tokens[0] == "-i":
-            tokens.pop(0)
+    # `command`/`builtin` and `env` are prefixes, and they compose:
+    # `command env LD_PRELOAD=... ls` must reach the same dangerous-variable
+    # check as plain `env LD_PRELOAD=... ls`, so strip them in a loop
+    # rather than once each in a fixed order.
+    env_chdir = False
+    while tokens and tokens[0] in {"command", "builtin", "env"}:
+        prefix = tokens.pop(0)
+        if prefix in {"command", "builtin"}:
+            if tokens and tokens[0] in {"-v", "-V"}:
+                return RiskLevel.LOW, "command lookup"
+            while tokens and tokens[0] in {"-p", "--"}:
+                tokens.pop(0)
+            if not tokens:
+                return RiskLevel.LOW, "command lookup"
+            continue
+        tokens, env_tier, chdir = _strip_env_options(tokens)
+        env_chdir = env_chdir or chdir
+        if env_tier is not None:
+            return env_tier
         dangerous = _dangerous_assignment(tokens)
         if dangerous is not None:
             return (
                 RiskLevel.HIGH,
                 f"setting {dangerous} changes how later commands execute",
             )
-        while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
+        while tokens and _ENV_ASSIGN.match(tokens[0]):
             tokens.pop(0)
         if not tokens:
             return RiskLevel.HIGH, "env lists the whole process environment (may expose credentials)"
-    if tokens[0] in {"command", "builtin"}:
-        tokens.pop(0)
-        if tokens and tokens[0] in {"-v", "-V"}:
-            return RiskLevel.LOW, "command lookup"
-        if not tokens:
-            return RiskLevel.LOW, "command lookup"
+    if env_chdir:
+        # The inner command runs in a directory the boundary checks never
+        # saw; tier it, but never below MEDIUM.
+        inner_level, inner_reason = _segment_tier(
+            shlex.join(tokens), settings, loop_vars=loop_vars
+        )
+        if inner_level is RiskLevel.LOW:
+            return RiskLevel.MEDIUM, "env -C changes where the command runs"
+        return inner_level, inner_reason
     if tokens[0] in {"sudo", "doas", "su"}:
         # sudo/doas/su are a privilege prefix, not the work itself: tier the
         # inner command. `sudo git status` is LOW, `sudo rm -rf /` is HIGH.

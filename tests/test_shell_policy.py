@@ -799,10 +799,24 @@ def test_export_path_assignment_is_not_a_computed_path() -> None:
         "export FOO=bar && ls",
         "local x=$HOME/y; echo hi",
         "unset FOO; ls",
+        # Removing a variable injects nothing, and bare `unset` lists
+        # nothing: neither asks like setting it or bare `export` does.
+        "unset LD_PRELOAD; ls",
+        "unset; ls",
         'builtin export PATH="$PWD/bin:$PATH" && ls',
     ):
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+
+    # env options and prefixes around a plain read stay read-only.
+    for command in (
+        "env -u FOO ls",
+        "env -- ls",
+        "env -i ls",
+        "command env FOO=bar ls",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.LOW, (command, tier, reason)
 
     # Shapes that change how later commands execute, list the environment,
     # or are not plain assignments still ask — however they are spelled.
@@ -810,6 +824,16 @@ def test_export_path_assignment_is_not_a_computed_path() -> None:
         "export LD_PRELOAD=/tmp/evil.so && ls",
         "LD_PRELOAD=/tmp/evil.so ls",
         "env LD_PRELOAD=/tmp/evil.so ls",
+        # The same assignment behind a prefix or env options asks too.
+        "command env LD_PRELOAD=/tmp/evil.so ls",
+        "builtin env LD_PRELOAD=/tmp/evil.so ls",
+        "command -p env LD_PRELOAD=/tmp/evil.so ls",
+        "env -u FOO LD_PRELOAD=/tmp/evil.so ls",
+        "env --unset=FOO LD_PRELOAD=/tmp/evil.so ls",
+        "env -- LD_PRELOAD=/tmp/evil.so ls",
+        "env -i LD_PRELOAD=/tmp/evil.so ls",
+        "env -iu FOO LD_PRELOAD=/tmp/evil.so ls",
+        "env -S 'LD_PRELOAD=/tmp/evil.so ls'",
         "export BASH_ENV=/tmp/evil.sh && ls",
         "export",
         "export -p",
