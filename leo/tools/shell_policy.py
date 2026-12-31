@@ -135,6 +135,35 @@ _KEYWORDS_WITH_BODY = frozenset({"if", "while", "until", "do", "then", "else", "
 _TEST_COMMANDS = frozenset({"[", "test", "[["})
 # A `timeout` duration: a number with an optional s/m/h/d suffix, or "inf".
 _TIMEOUT_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+# Builtins whose operands are variable names/assignments, not file paths.
+# Reading `export PATH="$PWD/bin:$PATH"` as an unknown program made its
+# assignment a "computed path" and asked on every PATH prepend.
+_VAR_MUTATE_BUILTINS = frozenset(
+    {"export", "local", "declare", "typeset", "readonly", "unset"}
+)
+_VAR_ASSIGN_ARG = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:\+?=.*)?$"
+)
+# Variables that change how later commands execute: dynamic-loader and
+# interpreter option injection, shell startup files, and exec hooks. Setting
+# one is not a plain assignment, however it is spelled (`export X=...`,
+# `X=... cmd`, `env X=... cmd`).
+_DANGEROUS_ENV_VARS = frozenset(
+    {
+        "BASH_ENV", "ENV", "ZDOTDIR", "IFS", "SHELLOPTS", "BASHOPTS",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT",
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_PAGER",
+        "LESSOPEN", "LESSCLOSE", "PAGER",
+    }
+)
+
+
+def _is_dangerous_env_var(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper in _DANGEROUS_ENV_VARS
+        or upper.startswith(("LD_", "DYLD_"))
+    )
 
 
 def _mask_quoted(text: str, *, mask_double: bool = True) -> str:
@@ -1403,6 +1432,7 @@ def _boundary_reason(
             or name in _DEV_TEST_TOOLS
             or name in _PACKAGE_MANAGERS
             or name in _NETWORK_TOOLS
+            or name in _VAR_MUTATE_BUILTINS
             or name == "gh"
         )
         if not known:
@@ -2140,7 +2170,6 @@ _SIMPLE_VAR_REF = re.compile(
 )
 _NON_LITERAL_ITEM_CHARS = frozenset("$`{}*?[]")
 _MAX_LOOP_EXPANSIONS = 64
-_VAR_MUTATE_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly", "unset"})
 
 
 class _LoopState:
@@ -2463,6 +2492,64 @@ def _loop_keyword_tier(
     return RiskLevel.LOW, f"shell keyword {keyword}"
 
 
+def _var_mutate_tier(name: str, args: list[str]) -> tuple[RiskLevel, str]:
+    """Tier `export`/`local`/`declare`/`typeset`/`readonly`/`unset`.
+
+    Their operands are variable names and assignments, not file paths, so
+    `export PATH="$PWD/bin:$PATH"` is a plain assignment (MEDIUM, audited),
+    not a computed path. The rest of the command line is tiered segment by
+    segment, so what runs after the export is judged on its own merits.
+    Three shapes still ask: a bare listing form (`export` alone prints the
+    whole environment, like bare `env`), a variable that changes how later
+    commands execute (loader/startup/exec-hook variables), and operands
+    that are not names/assignments (`export $(...)`, `export -f func`).
+    """
+    operands: list[str] = []
+    flags_done = False
+    for arg in args:
+        if not flags_done and arg == "--":
+            flags_done = True
+            continue
+        if not flags_done and len(arg) > 1 and arg[0] in "-+" and arg[1:].isalpha():
+            if "f" in arg[1:] or "n" in arg[1:] and name in {"declare", "typeset", "local"}:
+                return (
+                    RiskLevel.HIGH,
+                    f"{name} {arg} exports a function or creates a nameref",
+                )
+            continue
+        operands.append(arg)
+    if not operands:
+        return (
+            RiskLevel.HIGH,
+            f"{name} lists the whole environment (may expose credentials)",
+        )
+    for operand in operands:
+        match = _VAR_ASSIGN_ARG.match(operand)
+        if match is None:
+            return (
+                RiskLevel.HIGH,
+                f"{name} operand is not a variable assignment ({operand})",
+            )
+        if _is_dangerous_env_var(match.group(1)):
+            return (
+                RiskLevel.HIGH,
+                f"setting {match.group(1)} changes how later commands execute",
+            )
+    return RiskLevel.MEDIUM, f"{name} sets a shell variable"
+
+
+def _dangerous_assignment(tokens: list[str]) -> str | None:
+    """The first leading `NAME=value` that changes how a command executes."""
+    for token in tokens:
+        match = _ENV_ASSIGN.match(token)
+        if match is None:
+            break
+        name = token.split("=", 1)[0]
+        if _is_dangerous_env_var(name):
+            return name
+    return None
+
+
 def _segment_tier(
     segment: str,
     settings: Settings,
@@ -2480,6 +2567,12 @@ def _segment_tier(
         return RiskLevel.HIGH, "unparseable command"
     if not tokens:
         return RiskLevel.LOW, "empty segment"
+    dangerous = _dangerous_assignment(tokens)
+    if dangerous is not None:
+        return (
+            RiskLevel.HIGH,
+            f"setting {dangerous} changes how later commands execute",
+        )
     while tokens and _ENV_ASSIGN.match(tokens[0]):
         tokens.pop(0)
     if not tokens:
@@ -2493,6 +2586,14 @@ def _segment_tier(
         return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars)
     if tokens[0] == "env":
         tokens.pop(0)
+        while tokens and tokens[0] == "-i":
+            tokens.pop(0)
+        dangerous = _dangerous_assignment(tokens)
+        if dangerous is not None:
+            return (
+                RiskLevel.HIGH,
+                f"setting {dangerous} changes how later commands execute",
+            )
         while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
             tokens.pop(0)
         if not tokens:
@@ -2544,9 +2645,16 @@ def _segment_tier(
                 f"git inspects a repository outside the workspace ({scope})",
             )
         return RiskLevel.LOW, "git read-only form"
+    var_tier: tuple[RiskLevel, str] | None = None
+    if name in _VAR_MUTATE_BUILTINS:
+        var_tier = _var_mutate_tier(name, args)
+        if var_tier[0] is RiskLevel.HIGH:
+            return var_tier
     level, boundary = _boundary_reason(name, args, segment, settings, loop_vars=loop_vars)
     if boundary:
         return level, boundary
+    if var_tier is not None:
+        return var_tier
     if _is_headless_local_render(name, args, settings):
         return RiskLevel.MEDIUM, f"{name} renders a local file in headless mode"
     if name == "printenv" and not args:

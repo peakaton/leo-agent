@@ -784,6 +784,49 @@ def test_shell_loop_keywords_are_structure_not_unknown_programs() -> None:
     assert tier is RiskLevel.HIGH, (tier, reason)
 
 
+def test_export_path_assignment_is_not_a_computed_path() -> None:
+    """`export PATH="$PWD/bin:$PATH"` sets a variable; it is not a file operand.
+
+    The assignment used to read as a computed path outside a reviewable
+    location, so prepending a workspace-local bin directory asked as high
+    risk, approve-once only. The program after the export is still tiered
+    on its own merits.
+    """
+    settings = _settings()
+    for command in (
+        'export PATH="$PWD/.tmp/tool/bin:$PATH" && tool guide list 2>&1 | cut -c1-120',
+        'export PATH="$PWD/.tmp/bin:$PATH" && ls',
+        "export FOO=bar && ls",
+        "local x=$HOME/y; echo hi",
+        "unset FOO; ls",
+        'builtin export PATH="$PWD/bin:$PATH" && ls',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+
+    # Shapes that change how later commands execute, list the environment,
+    # or are not plain assignments still ask — however they are spelled.
+    for command in (
+        "export LD_PRELOAD=/tmp/evil.so && ls",
+        "LD_PRELOAD=/tmp/evil.so ls",
+        "env LD_PRELOAD=/tmp/evil.so ls",
+        "export BASH_ENV=/tmp/evil.sh && ls",
+        "export",
+        "export -p",
+        "export $(cat names.txt)",
+        "export -f some_func",
+        "declare -n ref=PATH; echo hi",
+        'export PATH="$PWD/bin:$PATH" && rm -rf build',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+    # The credential boundary still applies to an export's value.
+    tier, reason = assess_command("export FOO=$API_TOKEN && ls", settings)
+    assert tier is RiskLevel.MEDIUM, (tier, reason)
+    assert "secret" in reason
+
+
 _READONLY_HEREDOC = (
     ".venv/bin/python - <<'PY'\n"
     "import sqlite3, json\n"
