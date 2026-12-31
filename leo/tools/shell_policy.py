@@ -1992,23 +1992,98 @@ _INLINE_FLAG_LETTERS = {
     "sh": "c",
     "zsh": "c",
 }
+_INLINE_LONG_OPTIONS = {
+    "node": frozenset({"--eval", "--print"}),
+    "bash": frozenset({"--command"}),
+    "sh": frozenset({"--command"}),
+    "zsh": frozenset({"--command"}),
+}
+# Short options whose value is the rest of the cluster or the next
+# argument. Scanning past one without consuming its value would read the
+# value as the script file and miss a real inline flag after it
+# (``python3 -W ignore -c ...``, ``node -r ./setup.js -e ...``), while
+# scanning into the attached value would read ``python3 -Wc`` — a warning
+# filter named "c" — as inline code.
+_VALUE_TAKING_SHORT_OPTIONS = {
+    "python": "WX",
+    "python3": "WX",
+    "node": "rC",
+    "perl": "IMmFx",
+    "ruby": "IrCEFKx",
+    "bash": "oO",
+    "sh": "oO",
+    "zsh": "oO",
+}
+_VALUE_TAKING_LONG_OPTIONS = {
+    "python": frozenset({"--check-hash-based-pycs"}),
+    "python3": frozenset({"--check-hash-based-pycs"}),
+    "node": frozenset({
+        "--conditions", "--cpu-prof-dir", "--diagnostic-dir", "--env-file",
+        "--env-file-if-exists", "--experimental-loader", "--heap-prof-dir",
+        "--icu-data-dir", "--import", "--input-type", "--loader",
+        "--max-old-space-size", "--openssl-config", "--redirect-warnings",
+        "--report-directory", "--report-filename", "--require", "--title",
+        "--trace-event-categories", "--trace-event-file-pattern",
+        "--watch-path",
+    }),
+    "ruby": frozenset({
+        "--disable", "--dump", "--enable", "--encoding",
+        "--external-encoding", "--internal-encoding",
+    }),
+    "bash": frozenset({"--init-file", "--rcfile"}),
+    "sh": frozenset({"--init-file", "--rcfile"}),
+    "zsh": frozenset({"--init-file", "--rcfile"}),
+}
 
 
 def _has_inline_flag(name: str, args: list[str]) -> bool:
-    """True when an interpreter argument carries its inline-code flag.
+    """True when an interpreter carries its inline-code flag as an option.
 
     The flag usually stands alone (``-c``), but short flags combine:
     ``bash -lc``, ``python3 -uc`` and ``perl -we`` all carry the same
     inline code. Matching whole arguments only read those as an opaque
     script target and asked about ordinary read-only work.
+
+    Only option position counts. The first non-option argument is a
+    script file, and everything after it belongs to that script:
+    ``python3 /etc/evil.py -uc`` runs the script with ``-uc`` as its
+    argument, so the script itself must be tiered, not waved through as
+    inline code. Options that take a value (python ``-W``/``-X``, node
+    ``-r``, shell ``-o``) consume it before the scan continues, so a
+    real inline flag after one still counts.
     """
     letters = _INLINE_FLAG_LETTERS.get(name, "")
-    for arg in args:
-        if arg in {"-c", "-e", "-p", "--eval", "--command"}:
+    if not letters:
+        return False
+    value_short = _VALUE_TAKING_SHORT_OPTIONS.get(name, "")
+    value_long = _VALUE_TAKING_LONG_OPTIONS.get(name, frozenset())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return False  # what follows is a script file, not options
+        if arg in _INLINE_LONG_OPTIONS.get(name, frozenset()):
             return True
-        if letters and re.fullmatch(r"-[A-Za-z]+", arg):
-            if any(letter in arg[1:] for letter in letters):
-                return True
+        if arg.startswith("--"):
+            option, attached, _ = arg.partition("=")
+            index += 2 if not attached and option in value_long else 1
+            continue
+        if len(arg) > 1 and arg[0] == "-" and arg[1].isalnum():
+            consumed_next = False
+            for position, char in enumerate(arg[1:], start=1):
+                if char in letters:
+                    return True
+                if char in value_short:
+                    # The rest of the cluster is the attached value
+                    # (``-Wignore``, ``-MData::Dumper``); a value option
+                    # in last position takes the next argument instead.
+                    consumed_next = position == len(arg) - 1
+                    break
+                if name in {"python", "python3"} and char == "m":
+                    return False  # -m runs a module; the rest is its argv
+            index += 2 if consumed_next else 1
+            continue
+        return False  # first non-option argument is a script file
     return False
 
 
@@ -2873,6 +2948,7 @@ def _path_wrapper_tier(
     tokens: list[str],
     settings: Settings,
     loop_vars: dict[str, tuple[str, ...]] | None = None,
+    _depth: int = 0,
 ) -> tuple[RiskLevel, str]:
     """Tier an `env`/`xargs` spelling at a non-system path (`./env`).
 
@@ -2906,7 +2982,7 @@ def _path_wrapper_tier(
         inner = parsed if parsed else []
     if inner:
         inner_level, inner_reason = _segment_tier(
-            shlex.join(inner), settings, loop_vars=loop_vars
+            shlex.join(inner), settings, loop_vars=loop_vars, _depth=_depth + 1
         )
         if inner_level is RiskLevel.HIGH:
             return inner_level, inner_reason
@@ -3072,7 +3148,9 @@ def _segment_tier(
     # (`./env`): the system spellings were consumed as wrappers above.
     wrapper_tier: tuple[RiskLevel, str] | None = None
     if name in {"env", "xargs"}:
-        wrapper_tier = _path_wrapper_tier(name, tokens, settings, loop_vars=loop_vars)
+        wrapper_tier = _path_wrapper_tier(
+            name, tokens, settings, loop_vars=loop_vars, _depth=_depth
+        )
         if wrapper_tier[0] is RiskLevel.HIGH:
             return wrapper_tier
     level, boundary = _boundary_reason(name, args, segment, settings, loop_vars=loop_vars)

@@ -1423,3 +1423,54 @@ def test_bash_lc_read_only_inner_command_does_not_ask() -> None:
     tier, reason = assess_command("python3 -uc 'print(1)'", settings)
     assert tier is RiskLevel.MEDIUM, (tier, reason)
     assert "opaque target" not in reason
+
+
+def test_script_plus_trailing_inline_flag_still_tiers_the_script() -> None:
+    """An inline-looking flag after a script file is the script's argument.
+
+    ``_has_inline_flag`` used to scan every argument, so
+    ``python3 /etc/evil.py -uc`` read as inline code (MEDIUM) and the
+    script was never tiered, where the script alone asks HIGH. Only an
+    inline flag in option position — before the first non-option
+    argument — counts.
+    """
+    settings = _settings()
+    for command in (
+        "python3 /etc/evil.py -uc",
+        "python3 /etc/evil.py -c 'print(1)'",
+        "node /etc/evil.js -e x",
+        "bash /tmp/evil -lc ls",
+        "bash /tmp/evil -c ls",
+        "perl /etc/evil.pl -we x",
+        "ruby /etc/evil.rb -e x",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+        assert "inline code" not in reason, (command, reason)
+
+    # A real inline flag after a value-taking option still counts: the
+    # option's value is not the script file.
+    for command in (
+        "python3 -W ignore -c 'print(1)'",
+        "python3 -X dev -c 'print(1)'",
+        "python3 -Wignore -uc 'print(1)'",
+        "node -r ./setup.js -e '1'",
+        "perl -MData::Dumper -e 'print(1)'",
+        "ruby -I lib -e 'puts 1'",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "inline code" in reason, (command, reason)
+
+
+def test_deep_path_wrapper_nesting_asks_instead_of_recursing() -> None:
+    """``./env`` repeated hundreds of times tiers HIGH, not RecursionError.
+
+    ``_path_wrapper_tier`` recursed into ``_segment_tier`` without
+    threading ``_depth``, so the nesting cap never fired on that path
+    and a crafted command line crashed the classifier.
+    """
+    settings = _settings()
+    command = " ".join(["./env"] * 500 + ["ls"])
+    tier, reason = assess_command(command, settings)
+    assert tier is RiskLevel.HIGH, (tier, reason)
