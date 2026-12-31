@@ -426,6 +426,23 @@ class PermissionManagerImpl:
         # owner gets a card naming the path and can say yes for this exact
         # call. Malformed paths (NUL, unresolvable) stay hard-denied.
         outside_roots = bool(violation and violation.startswith("path outside allowed roots"))
+        # A call can carry several outside operands (copy source and
+        # destination). The card must name every path the owner is being
+        # asked to admit, not only the first violating operand.
+        outside_reason = violation
+        outside_paths = context.pop("outside_paths", None) or []
+        if outside_roots:
+            named: list[str] = []
+            for candidate in outside_paths:
+                operand_violation = self._path_violation(str(candidate))
+                if (
+                    operand_violation
+                    and operand_violation.startswith("path outside allowed roots")
+                    and operand_violation not in named
+                ):
+                    named.append(operand_violation)
+            if named:
+                outside_reason = "; ".join(named)
         if violation and not outside_roots:
             allowed, reason = False, violation
         elif outside_roots:
@@ -433,7 +450,7 @@ class PermissionManagerImpl:
             # approval binds to the exact arguments and is never trustable
             # into a standing grant.
             risk = RiskLevel.HIGH
-            reason = violation
+            reason = outside_reason
 
         # Previously granted approval for this exact action/resource/actor/risk.
         # An unverified ID is never sufficient to clear a HIGH-risk gate.
@@ -551,7 +568,10 @@ class PermissionManagerImpl:
         # unclassified dev commands reach it; hardline reasons never do.
         review_answered = False
         if (
-            allowed and not grant_applied and not policy_asks and risk is RiskLevel.HIGH
+            # A model auto-review must not waive confinement on its own:
+            # outside the configured roots still cards for the owner.
+            allowed and not outside_roots and not grant_applied and not policy_asks
+            and risk is RiskLevel.HIGH
             and self.settings.security.high_risk_requires_approval and not verified_approval
             and self.settings.security.approval_mode == "smart"
             and self.settings.security.reviewer_enabled
@@ -584,8 +604,14 @@ class PermissionManagerImpl:
                 or (
                     not grant_applied and not review_answered
                     and risk is RiskLevel.HIGH
-                    and self.settings.security.high_risk_requires_approval
                     and self.settings.security.approval_mode != "off"
+                    and (
+                        self.settings.security.high_risk_requires_approval
+                        # Confinement is its own ask: turning off high-risk
+                        # approvals does not silently admit outside paths.
+                        # Only approval mode off (yolo) runs them card-free.
+                        or outside_roots
+                    )
                 )
             )
         ):
@@ -635,13 +661,13 @@ class PermissionManagerImpl:
                 (
                     approval_id, created.isoformat(), deadline.isoformat(), "pending",
                     actor, action, resource, risk.value,
-                    violation if outside_roots else "high-risk action requires explicit approval",
+                    outside_reason if outside_roots else "high-risk action requires explicit approval",
                     actor,
                     json.dumps(metadata, ensure_ascii=False),
                 ),
             )
             allowed, requires_approval = False, True
-            reason = violation if outside_roots else "approval required"
+            reason = outside_reason if outside_roots else "approval required"
             self._schedule_expiry(approval_id, timeout)
             if self.events:
                 emitted_command = full_command or command_preview
@@ -676,10 +702,21 @@ class PermissionManagerImpl:
                     ),
                 )
 
+        # Owner-configured no-card allows admit the outside path for this one
+        # call, exactly like a verified approval. A smart-mode model review
+        # never sets this (it cannot answer an outside-roots ask above).
+        outside_roots_admitted = bool(
+            outside_roots and allowed and not requires_approval
+            and (
+                verified_approval
+                or self.settings.security.approval_mode == "off"
+            )
+        )
         decision = Decision(
             allowed=allowed, reason=reason, risk=risk,
             requires_approval=requires_approval, approval_id=approval_id,
             verified_approval=verified_approval,
+            outside_roots_admitted=outside_roots_admitted,
         )
         audit_metadata: dict[str, Any] = {}
         if verified_approval and approval_id:

@@ -446,6 +446,10 @@ class Decision(BaseRecord):
     approval_id: str | None = None
     # True only when the supplied approval was verified for this exact action.
     verified_approval: bool = False
+    # True when a path outside the configured roots was admitted for this one
+    # call by the owner: a verified approval or approval mode off. Never set by a model auto-review, so the
+    # executor may pass one-call roots to the handler only on this flag.
+    outside_roots_admitted: bool = False
 
 
 class ChatMessage(BaseRecord):

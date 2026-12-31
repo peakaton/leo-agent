@@ -192,6 +192,50 @@ async def test_outside_roots_denied_approval_stays_denied(sec_env):
     assert not decision.allowed
 
 
+async def test_outside_roots_approval_mode_off_runs_without_card(sec_env):
+    """Yolo mode: outside path runs end to end, no card from either gate."""
+    register_builtins(sec_env.registry)
+    sec_env.settings.security.approval_mode = "off"
+    outside = sec_env.tmp_path.parent / f"outside-yolo-{sec_env.tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    (outside / "note.txt").write_text("hello", encoding="utf-8")
+    result = await sec_env.executor.execute(
+        ToolCall(name="list_files", arguments={"path": str(outside)}, actor="tester")
+    )
+    assert result.success, result.error
+    pending = await db.fetchall("SELECT id FROM approvals WHERE status='pending'")
+    assert pending == []
+
+
+async def test_outside_roots_card_names_every_outside_operand(sec_env):
+    """A copy with both operands outside cards both paths, not only source."""
+    from leo.tools import file_tools
+
+    file_tools.register(sec_env.registry)
+    outside = sec_env.tmp_path.parent / f"outside-copy-{sec_env.tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    source = outside / "source.txt"
+    source.write_text("hello", encoding="utf-8")
+    destination = outside / "destination.txt"
+    call = ToolCall(
+        name="file_copy",
+        arguments={"source": str(source), "destination": str(destination)},
+        actor="tester",
+    )
+    with pytest.raises(ApprovalRequired) as asked:
+        await sec_env.executor.execute(call)
+    assert str(source) in asked.value.reason
+    assert str(destination) in asked.value.reason
+    row = await db.fetchone(
+        "SELECT reason FROM approvals WHERE id=?", (asked.value.approval_id,)
+    )
+    assert str(source) in row["reason"] and str(destination) in row["reason"]
+    await sec_env.permissions.resolve_approval(asked.value.approval_id, True, "owner")
+    result = await sec_env.executor.execute(call, approval_id=asked.value.approval_id)
+    assert result.success, result.error
+    assert destination.read_text(encoding="utf-8") == "hello"
+
+
 async def test_malformed_path_stays_hard_denied(sec_env):
     decision = await sec_env.permissions.authorize(
         "alice", "tool:read_file", "/tmp/bad\x00path", RiskLevel.LOW,
