@@ -19,7 +19,7 @@ from leo.config import Settings
 from leo.contracts import ToolCall
 from leo.events import EventBus
 from leo.integrations.attachments import MAX_BYTES, AttachmentStore
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, attachment_tools
 
 EXPECTED = {"attachment_list", "attachment_info", "attachment_add", "attachment_remove"}
@@ -152,23 +152,23 @@ async def test_add_from_local_path_and_store_mime_size_rules(monkeypatch, tmp_pa
 
 
 
-async def test_path_traversal_is_denied(monkeypatch, tmp_path) -> None:
+async def test_path_traversal_asks_for_approval(monkeypatch, tmp_path) -> None:
     env = _env(monkeypatch, tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_text("SENSITIVE")
     arguments = {"name": "outside.txt", "mime": "text/plain", "path": str(outside)}
-    result = await env.executor.execute(ToolCall(name="attachment_add", arguments=arguments))
-    assert result.success is False and result.decision == "denied"
-    assert "outside allowed roots" in (result.error or "")
+    with pytest.raises(ApprovalRequired) as asked:
+        await env.executor.execute(ToolCall(name="attachment_add", arguments=arguments))
+    assert "outside allowed roots" in asked.value.reason
     # Handler-level guard also holds when callers bypass the executor's resource check.
     with pytest.raises(PermissionError, match="outside allowed workspace"):
         await attachment_tools.attachment_add(
             arguments, {"settings": env.settings, "services": {"attachments": env.store}}
         )
-    relative = await env.executor.execute(ToolCall(name="attachment_add", arguments={
-        "name": "passwd", "mime": "text/plain", "path": "../../etc/passwd",
-    }))
-    assert relative.success is False
+    with pytest.raises(ApprovalRequired):
+        await env.executor.execute(ToolCall(name="attachment_add", arguments={
+            "name": "passwd", "mime": "text/plain", "path": "../../etc/passwd",
+        }))
     assert await db.fetchall("SELECT id FROM attachments") == []
 
 

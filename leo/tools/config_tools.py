@@ -166,6 +166,10 @@ def _config_roots(ctx: Mapping[str, Any]) -> list[Path]:
     declared = os.getenv("LEO_CONFIG")
     if declared:
         roots.append(Path(declared).expanduser().resolve())
+    # One-call roots the executor sets only after a verified owner approval
+    # for this exact call; never caller-supplied.
+    for path in (ctx.get("allowed_roots") or []):
+        roots.append(Path(path).expanduser().resolve())
     return roots
 
 

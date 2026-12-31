@@ -206,7 +206,8 @@ async def test_static_path_floor(env) -> None:
         )
     )
     assert inside.verdict == "allow"
-    assert outside.verdict == "deny"
+    # Outside the configured roots escalates to the owner's approval card.
+    assert outside.verdict == "ask"
     assert "outside allowed roots" in outside.reason
 
 

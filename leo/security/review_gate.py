@@ -427,6 +427,11 @@ class PreActionReview:
                 return _static("deny", f"hardline/policy floor: {denial}")
         violation = self._path_violation(request.resource)
         if violation:
+            # Outside the configured roots is the owner's call, not a floor:
+            # escalate to the approval card (prior authority answers it in
+            # review()). Malformed paths stay denied.
+            if violation.startswith("path outside allowed roots"):
+                return _static("ask", violation)
             return _static("deny", violation)
         if (
             request.risk is RiskLevel.HIGH

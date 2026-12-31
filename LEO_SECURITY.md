@@ -12,8 +12,10 @@ scoping would require a schema/identity migration and is not implemented.
 
 ## Boundaries
 
-- **Workspace restriction**: path-bearing tool resources must resolve inside the
-  project root or configured `allowed_roots`; otherwise the action is denied.
+- **Workspace restriction**: by default `allowed_roots` is `/`, so LEO can work
+  across the owner's own system. An operator who confines `allowed_roots` gets
+  an approval card for a path outside them; approving runs that exact call
+  once and does not widen the roots. Malformed paths are denied outright.
 - **Risk tiers**: low (read/analyze) allowed; medium (modify project files,
   install dependencies, run scripts) allowed by policy flag; high (delete,
   external messages, publish/deploy, destructive infrastructure) requires

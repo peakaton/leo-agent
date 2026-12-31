@@ -17,7 +17,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import RiskLevel, ToolCall
 from leo.events import EventBus
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import config_tools
 from leo.tools.executor import ToolExecutorImpl
 from leo.tools.registry import ToolRegistry
@@ -502,14 +502,13 @@ async def test_invalid_arguments_never_reach_handler(env):
     assert rows[0]["decision"] == "error" and rows[0]["success"] == 0
 
 
-async def test_config_path_outside_allowed_roots_is_denied(env, tmp_path):
+async def test_config_path_outside_allowed_roots_asks(env, tmp_path):
     outside = tmp_path.parent / "outside-config-dir" / "config.yaml"
-    result = await run(env, "config_get", {"key": "server.port", "config_path": str(outside)})
-    assert result.success is False
-    assert result.decision == "denied"
-    assert "path outside allowed roots" in (result.error or "")
+    with pytest.raises(ApprovalRequired) as asked:
+        await run(env, "config_get", {"key": "server.port", "config_path": str(outside)})
+    assert "path outside allowed roots" in asked.value.reason
     rows = await tool_rows("config_get")
-    assert rows[0]["decision"] == "denied"
+    assert rows[0]["decision"] == "pending"
 
 
 # --------------------------------------------------------------------------- independent path and input caps

@@ -13,7 +13,7 @@ from leo import db
 from leo.config import Settings
 from leo.contracts import ToolCall, RiskLevel
 from leo.events import EventBus
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, file_tools
 
 TOOL_NAMES = ["file_copy", "file_move", "file_hash", "file_diff", "dir_tree"]
@@ -170,7 +170,7 @@ async def test_dir_tree_real_entries_and_depth_limit(env) -> None:
     assert "sub" in shallow_paths and "sub/b.txt" not in shallow_paths
 
 
-async def test_path_traversal_and_symlink_escapes_are_denied(
+async def test_path_traversal_and_symlink_escapes_ask_for_approval(
     env, tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     outside = tmp_path_factory.mktemp("outside")
@@ -179,35 +179,35 @@ async def test_path_traversal_and_symlink_escapes_are_denied(
     inside = env.tmp_path / "inside.txt"
     inside.write_text("ok")
 
-    direct = await _run(env, "file_copy", {
-        "source": str(secret), "destination": str(env.tmp_path / "copied.txt"),
-    })
-    assert not direct.success and direct.decision == "denied"
-    assert "outside allowed roots" in direct.error
+    with pytest.raises(ApprovalRequired) as asked:
+        await _run(env, "file_copy", {
+            "source": str(secret), "destination": str(env.tmp_path / "copied.txt"),
+        })
+    assert "outside allowed roots" in asked.value.reason
 
     destination = outside / "new.txt"
-    write_escape = await _run(env, "file_copy", {
-        "source": str(inside), "destination": str(destination),
-    })
-    assert not write_escape.success and "outside allowed roots" in write_escape.error
+    with pytest.raises(ApprovalRequired):
+        await _run(env, "file_copy", {
+            "source": str(inside), "destination": str(destination),
+        })
     assert not destination.exists()
 
     dotdot = env.tmp_path / ".." / outside.name / "secret.txt"
-    escaped = await _run(env, "file_hash", {"path": str(dotdot)})
-    assert not escaped.success and "outside allowed roots" in escaped.error
+    with pytest.raises(ApprovalRequired):
+        await _run(env, "file_hash", {"path": str(dotdot)})
 
     link = env.tmp_path / "secret-link.txt"
     link.symlink_to(secret)
-    symlink_read = await _run(env, "file_hash", {"path": str(link)})
-    assert not symlink_read.success and "outside allowed roots" in symlink_read.error
+    with pytest.raises(ApprovalRequired):
+        await _run(env, "file_hash", {"path": str(link)})
 
     target = outside / "target.txt"
     link_out = env.tmp_path / "link-out.txt"
     link_out.symlink_to(target)
-    symlink_write = await _run(env, "file_copy", {
-        "source": str(inside), "destination": str(link_out),
-    })
-    assert not symlink_write.success and "outside allowed roots" in symlink_write.error
+    with pytest.raises(ApprovalRequired):
+        await _run(env, "file_copy", {
+            "source": str(inside), "destination": str(link_out),
+        })
     assert not target.exists()
 
     (env.tmp_path / "escape").symlink_to(outside, target_is_directory=True)

@@ -193,9 +193,10 @@ async def test_search_files_accepts_file_path(builtin_env):
 
     outside = env.tmp_path.parent / "outside-search.txt"
     outside.write_text("needle secret\n", encoding="utf-8")
-    denied = await _run(env, "search_files", {"path": str(outside), "pattern": "needle"})
-    assert not denied.success and denied.decision == "denied"
-    assert "outside allowed roots" in (denied.error or "")
+    # Outside the configured roots asks the owner instead of failing silently.
+    with pytest.raises(ApprovalRequired) as asked:
+        await _run(env, "search_files", {"path": str(outside), "pattern": "needle"})
+    assert "outside allowed roots" in asked.value.reason
 
 
 def test_terminal_spec_documents_actual_policy(builtin_env):
@@ -264,13 +265,12 @@ async def test_medium_risk_disabled_by_policy(env):
     assert "medium-risk" in result.error
 
 
-async def test_path_escape_denied(env):
+async def test_path_escape_asks_for_approval(env):
     register_builtins(env.registry)
     outside = str(env.tmp_path.parent / "outside-secret.txt")
-    result = await _run(env, "read_file", {"path": outside})
-    assert not result.success
-    assert "path outside allowed roots" in result.error
-    assert result.decision == "denied"
+    with pytest.raises(ApprovalRequired) as asked:
+        await _run(env, "read_file", {"path": outside})
+    assert "path outside allowed roots" in asked.value.reason
 
     with pytest.raises(PermissionError):
         await builtins.read_file({"path": outside}, {"settings": env.settings})
@@ -451,8 +451,8 @@ async def test_terminal_builtin(builtin_env):
         # does; both are denials and both name the reason.
         assert "not allowed" in denied.error or "action policy" in denied.error
 
-    escape = await _run(env, "terminal", {"command": "pwd", "cwd": str(env.tmp_path.parent)})
-    assert not escape.success and escape.decision == "denied"
+    with pytest.raises(ApprovalRequired):
+        await _run(env, "terminal", {"command": "pwd", "cwd": str(env.tmp_path.parent)})
 
 
 async def test_rg_missing_falls_back_to_bounded_grep(builtin_env, monkeypatch):

@@ -421,8 +421,19 @@ class PermissionManagerImpl:
         approval_id: str | None = None
 
         violation = self._path_violation(resource)
-        if violation:
+        # A path outside the configured roots is an approval ask, not a
+        # silent denial: LEO works across the owner's own system, so the
+        # owner gets a card naming the path and can say yes for this exact
+        # call. Malformed paths (NUL, unresolvable) stay hard-denied.
+        outside_roots = bool(violation and violation.startswith("path outside allowed roots"))
+        if violation and not outside_roots:
             allowed, reason = False, violation
+        elif outside_roots:
+            # The card is HIGH tier whatever the tool's own tier is, so the
+            # approval binds to the exact arguments and is never trustable
+            # into a standing grant.
+            risk = RiskLevel.HIGH
+            reason = violation
 
         # Previously granted approval for this exact action/resource/actor/risk.
         # An unverified ID is never sufficient to clear a HIGH-risk gate.
@@ -443,9 +454,12 @@ class PermissionManagerImpl:
         verified_approval = False
         if supplied_approval:
             row = await db.fetchone("SELECT * FROM approvals WHERE id=?", (supplied_approval,))
-            if self._approval_is_valid(row, actor, action, resource, risk, current_digest) and not violation:
-                # Workspace/path restrictions are a policy floor: an approval
-                # can authorize an action but cannot waive them.
+            if self._approval_is_valid(row, actor, action, resource, risk, current_digest) and (
+                not violation or outside_roots
+            ):
+                # A verified approval for this exact action/resource/arguments
+                # is the owner saying yes to this path once; it does not widen
+                # the configured roots for any later call.
                 allowed, reason, approval_id = True, "prior approval verified", supplied_approval
                 verified_approval = True
             else:
@@ -462,10 +476,11 @@ class PermissionManagerImpl:
         if allowed and risk is RiskLevel.MEDIUM and not self.settings.security.allow_medium_risk:
             allowed, reason = False, "medium-risk actions disabled by policy"
 
-        # YOLO mode: run HIGH-risk work without ordinary prompts. Path rules,
-        # the hardline floor, deny globs and medium-risk policy still apply.
+        # YOLO mode: run HIGH-risk work without ordinary prompts, including
+        # paths outside the configured roots. The hardline floor, deny globs
+        # and medium-risk policy still apply.
         if (
-            allowed and not violation and risk is RiskLevel.HIGH and not verified_approval
+            allowed and risk is RiskLevel.HIGH and not verified_approval
             and self.settings.security.approval_mode == "off"
         ):
             allowed, reason = True, "approval mode off"
@@ -620,11 +635,13 @@ class PermissionManagerImpl:
                 (
                     approval_id, created.isoformat(), deadline.isoformat(), "pending",
                     actor, action, resource, risk.value,
-                    "high-risk action requires explicit approval", actor,
+                    violation if outside_roots else "high-risk action requires explicit approval",
+                    actor,
                     json.dumps(metadata, ensure_ascii=False),
                 ),
             )
-            allowed, requires_approval, reason = False, True, "approval required"
+            allowed, requires_approval = False, True
+            reason = violation if outside_roots else "approval required"
             self._schedule_expiry(approval_id, timeout)
             if self.events:
                 emitted_command = full_command or command_preview

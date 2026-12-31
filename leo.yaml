@@ -412,9 +412,12 @@ security:
   #   - "git push --force*"
   deny_commands: []
   allowed_roots:
-    # `~` is expanded per operator (see Settings.resolve), so this file stays
-    # portable; add absolute roots only in a local, uncommitted override.
-    - ~/Downloads
+    # LEO works across the owner's own system by default: the whole
+    # filesystem is reachable, and destructive/credential/outbound work
+    # still asks via its own rules. To confine LEO to specific folders,
+    # replace `/` with those roots (for example ~/Downloads); a path
+    # outside them then asks for approval instead of failing silently.
+    - /
 
 resource_guard:
   # Read-only self-monitoring of LEO's own process. On sustained CPU or thread

@@ -155,6 +155,58 @@ async def test_path_violation_reason_not_masked_by_bogus_approval(sec_env):
     assert "outside allowed roots" in decision.reason
 
 
+async def test_outside_roots_asks_and_approved_call_runs(sec_env):
+    """Confined roots: outside path asks; approval runs that exact call once."""
+    register_builtins(sec_env.registry)
+    outside = sec_env.tmp_path.parent / "outside-documents"
+    outside.mkdir(exist_ok=True)
+    (outside / "note.txt").write_text("hello", encoding="utf-8")
+    call = ToolCall(
+        name="list_files", arguments={"path": str(outside)}, actor="tester",
+    )
+    with pytest.raises(ApprovalRequired) as asked:
+        await sec_env.executor.execute(call)
+    assert "outside allowed roots" in asked.value.reason
+    await sec_env.permissions.resolve_approval(asked.value.approval_id, True, "owner")
+    result = await sec_env.executor.execute(call, approval_id=asked.value.approval_id)
+    assert result.success, result.error
+    # The approval does not widen the roots: a fresh call asks again.
+    with pytest.raises(ApprovalRequired):
+        await sec_env.executor.execute(
+            ToolCall(name="list_files", arguments={"path": str(outside)}, actor="tester")
+        )
+
+
+async def test_outside_roots_denied_approval_stays_denied(sec_env):
+    outside = str(sec_env.tmp_path.parent / "outside-secret.txt")
+    pending = await sec_env.permissions.authorize(
+        "alice", "tool:read_file", outside, RiskLevel.LOW,
+        arguments={"path": outside},
+    )
+    assert pending.requires_approval and pending.approval_id
+    await sec_env.permissions.resolve_approval(pending.approval_id, False, "owner")
+    decision = await sec_env.permissions.authorize(
+        "alice", "tool:read_file", outside, RiskLevel.LOW,
+        approval_id=pending.approval_id, arguments={"path": outside},
+    )
+    assert not decision.allowed
+
+
+async def test_malformed_path_stays_hard_denied(sec_env):
+    decision = await sec_env.permissions.authorize(
+        "alice", "tool:read_file", "/tmp/bad\x00path", RiskLevel.LOW,
+    )
+    assert not decision.allowed and not decision.requires_approval
+    assert "NUL" in decision.reason
+
+
+def test_shipped_config_has_full_system_roots():
+    import yaml
+
+    shipped = yaml.safe_load(Path("leo.yaml").read_text(encoding="utf-8"))
+    assert shipped["security"]["allowed_roots"] == ["/"]
+
+
 async def test_webhooks_fail_closed_without_verification_material(monkeypatch):
     for name in ("TELEGRAM_WEBHOOK_SECRET", "DISCORD_PUBLIC_KEY", "WHATSAPP_APP_SECRET"):
         monkeypatch.delenv(name, raising=False)

@@ -34,7 +34,7 @@ from leo.integrations.browser import (
     BrowserPermissionError,
     PlaywrightBrowserBackend,
 )
-from leo.security.permissions import PermissionManagerImpl
+from leo.security.permissions import ApprovalRequired, PermissionManagerImpl
 from leo.tools import ToolExecutorImpl, ToolRegistry, operator_tools, preview_tools
 from leo.tools.file_tools import MAX_FILE_BYTES
 
@@ -242,7 +242,7 @@ async def test_valid_html_gets_navigable_http_url_without_shell_or_file_scheme(e
     await _run(env, "preview_close", {"url": url})
 
 
-async def test_outside_workspace_symlinks_and_unsafe_types_are_denied(env, tmp_path_factory) -> None:
+async def test_outside_workspace_symlinks_ask_and_unsafe_types_are_denied(env, tmp_path_factory) -> None:
     outside = tmp_path_factory.mktemp("outside")
     secret = outside / "secret.html"
     secret.write_text("<h1>secret</h1>")
@@ -265,6 +265,11 @@ async def test_outside_workspace_symlinks_and_unsafe_types_are_denied(env, tmp_p
         ("bad\x00.html", "NUL"),
     ]
     for value, expected in cases:
+        if expected == "outside allowed roots":
+            with pytest.raises(ApprovalRequired) as asked:
+                await _run(env, "preview_local_file", {"path": value})
+            assert expected in asked.value.reason
+            continue
         result = await _run(env, "preview_local_file", {"path": value})
         assert not result.success, (value, result)
         assert expected in (result.error or ""), (value, result.error)
