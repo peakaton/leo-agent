@@ -814,9 +814,26 @@ def test_export_path_assignment_is_not_a_computed_path() -> None:
         "env -- ls",
         "env -i ls",
         "command env FOO=bar ls",
+        # System-path spellings of env/xargs around a plain read too.
+        "/usr/bin/env FOO=bar ls",
+        "/bin/env FOO=bar ls",
+        "xargs ls",
+        "xargs -0 ls",
+        "xargs -I {} ls {}",
+        "xargs env FOO=bar ls",
+        "/usr/bin/xargs ls",
     ):
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.LOW, (command, tier, reason)
+
+    # A non-system path spelling is some other program sharing the name,
+    # not the system tool: it runs audited, never read-only.
+    for command in (
+        "./env FOO=bar ls",
+        "./xargs ls",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
 
     # Shapes that change how later commands execute, list the environment,
     # or are not plain assignments still ask — however they are spelled.
@@ -834,6 +851,19 @@ def test_export_path_assignment_is_not_a_computed_path() -> None:
         "env -i LD_PRELOAD=/tmp/evil.so ls",
         "env -iu FOO LD_PRELOAD=/tmp/evil.so ls",
         "env -S 'LD_PRELOAD=/tmp/evil.so ls'",
+        # Path spellings of env reach the same check, bare path-env lists
+        # the environment like bare env, and the inner command behind
+        # xargs is tiered instead of xargs being waved through.
+        "/usr/bin/env LD_PRELOAD=/tmp/evil.so ls",
+        "/usr/bin/env",
+        "command /usr/bin/env LD_PRELOAD=/tmp/evil.so ls",
+        "env /usr/bin/env LD_PRELOAD=/tmp/evil.so ls",
+        "xargs env LD_PRELOAD=/tmp/evil.so ls",
+        "xargs /usr/bin/env LD_PRELOAD=/tmp/evil.so ls",
+        "xargs rm build",
+        # A local script named env asks for the dangerous/bare shapes too.
+        "./env LD_PRELOAD=/tmp/evil.so ls",
+        "./env",
         "export BASH_ENV=/tmp/evil.sh && ls",
         "export",
         "export -p",
