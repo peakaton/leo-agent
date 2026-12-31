@@ -245,9 +245,14 @@ async def test_shell_tool_smart_off_manual_and_hardline(shell_env) -> None:
 
 async def test_shell_approval_is_consumed_once(shell_env) -> None:
     env = shell_env
+    # The inner `rm` keeps this HIGH; a plain bounded redirect inside
+    # `sh -c '...'` is MEDIUM now that the inner command is tiered itself.
     call = ToolCall(
         name="shell",
-        arguments={"command": "sh -c 'echo $(echo x) >> counter.txt'", "cwd": str(env.tmp_path)},
+        arguments={
+            "command": "sh -c 'rm -f counter.txt; echo x >> counter.txt'",
+            "cwd": str(env.tmp_path),
+        },
         actor="tester",
     )
     with pytest.raises(ApprovalRequired) as pending:
@@ -1353,3 +1358,68 @@ def test_risky_computed_and_loop_paths_still_ask() -> None:
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.HIGH, (command, tier, reason)
 
+
+def test_bash_lc_read_only_inner_command_does_not_ask() -> None:
+    """``bash -lc '<read-only>'`` is judged by the command inside it.
+
+    The combined ``-lc`` cluster used to match no inline-code flag, so the
+    inner string was taken for a script filename and tiered HIGH as an
+    "opaque target" — while ``bash -l -c`` and ``bash --login -c`` with the
+    same inner command ran at MEDIUM. An inner string mentioning a variable
+    was instead path-checked as a whole and asked as a "computed path".
+    The inner command is fully visible, so it is tiered as a command line,
+    with a MEDIUM floor for the wrapper (a login shell reads startup
+    files, so the run is audited even when the inner command only reads).
+    """
+    settings = _settings()
+    for command in (
+        "bash -lc 'command -v some-tool; ls -la ~/.some-tool 2>/dev/null | head -30'",
+        "bash -lc 'ls -la'",
+        "sh -lc 'ls -la'",
+        "zsh -lc 'ls -la'",
+        "bash -xc 'ls -la'",
+        "bash -ec 'ls -la'",
+        "bash -cl 'ls -la'",
+        "bash -l -c 'ls -la'",
+        "bash --login -c 'ls -la'",
+        "bash -o pipefail -lc 'ls -la'",
+        "bash -lc 'ls $HOME'",
+        "bash -lc 'for f in *.md; do echo $f; done'",
+        "bash -lc 'echo hi' myname '$HOME'",
+        "bash -lc \"bash -lc 'ls -la'\"",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "opaque target" not in reason, (command, reason)
+        assert "computed path" not in reason, (command, reason)
+
+    # The inner command keeps the tier it would have unwrapped: wrapping a
+    # destructive or computed command in a shell must not lower it, and a
+    # HIGH inner verdict outranks the MEDIUM credential verdict.
+    for command in (
+        "bash -lc 'rm -rf /tmp/x'",
+        "bash -c 'rm -rf /tmp/x'",
+        "bash -lc 'sudo rm x'",
+        "bash -lc 'cat ~/.ssh/id_rsa; rm x'",
+        "bash -lc \"$CMD\"",
+        "bash -lc 'eval $CMD'",
+        "bash -lc '$CMD'",
+        "bash -lc",
+        "bash --rcfile $HOME/evil.sh -c 'ls'",
+        "bash --rcfile /etc/evil.sh -c 'ls'",
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+    # A named startup file is executed before the inner command, so it is
+    # never waved through as plain read-only inline code.
+    tier, reason = assess_command(
+        "bash --rcfile ./startup.sh -c 'ls'", settings
+    )
+    assert tier is RiskLevel.MEDIUM, (tier, reason)
+    assert "startup file" in reason
+
+    # Combined inline flags are recognised for the other interpreters too.
+    tier, reason = assess_command("python3 -uc 'print(1)'", settings)
+    assert tier is RiskLevel.MEDIUM, (tier, reason)
+    assert "opaque target" not in reason
