@@ -6,9 +6,12 @@ import json
 import stat
 from typing import Any
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
+from leo.config import Settings
+from leo.doctor import _channels_check
 from leo.interfaces import cli as cli_mod
 from leo.models.catalog import CatalogResult, ProbeResult
 from leo.onboarding_wizard import WizardAnswers, load_env_file, run_wizard, write_env_file
@@ -987,3 +990,90 @@ def test_onboard_yes_custom_provider_without_base_url_fails_early_without_writes
     assert "--base-url" in result.output
     assert not config.exists()
     assert not env_file.exists()
+
+
+_CHANNEL_CREDENTIALS = {
+    "telegram": {"telegram_token": "telegram-unit-token"},
+    "whatsapp": {"whatsapp_token": "whatsapp-unit-token", "whatsapp_phone_id": "phone-id-123"},
+}
+
+
+def _onboard_channel(tmp_path: Any, channel: str, owners: list[str]) -> Any:
+    return run_wizard(
+        _answers(
+            channels=[channel], channel_owners={channel: owners},
+            **_CHANNEL_CREDENTIALS[channel],
+        ),
+        config_path=tmp_path / "leo.yaml", env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+
+
+@pytest.mark.parametrize("channel", ["telegram", "whatsapp"])
+@pytest.mark.parametrize("owners", [[], ["", "  "]])
+def test_channel_without_an_allowlist_is_rejected_before_writes(
+    tmp_path: Any, channel: str, owners: list[str]
+) -> None:
+    config = tmp_path / "leo.yaml"
+    env_file = tmp_path / "env"
+    config.write_text("models: {}\n")
+    env_file.write_text("UNRELATED=1\n")
+    installs: list[dict[str, Any]] = []
+    result = run_wizard(
+        _answers(
+            channels=[channel], channel_owners={channel: owners},
+            **_CHANNEL_CREDENTIALS[channel],
+        ),
+        config_path=config, env_file=env_file, probe=_ok_probe,
+        service_installer=lambda **kwargs: installs.append(kwargs) or {"ok": True},
+    )
+    assert not result.ok
+    assert result.error == f"{channel} needs an allowlist; pass --{channel}-owner"
+    assert config.read_text() == "models: {}\n"
+    assert env_file.read_text() == "UNRELATED=1\n"
+    assert not installs
+
+
+@pytest.mark.parametrize("channel", ["telegram", "whatsapp"])
+def test_rerun_preserves_then_replaces_the_allowlist(tmp_path: Any, channel: str) -> None:
+    config = tmp_path / "leo.yaml"
+
+    def allow() -> list[str]:
+        return yaml.safe_load(config.read_text())["channels"]["policies"][channel]["allow"]
+
+    for owners, expected in (
+        (["12345"], ["12345"]),
+        ([], ["12345"]),
+        (["67890"], ["67890"]),
+    ):
+        result = _onboard_channel(tmp_path, channel, owners)
+        assert result.ok, result.error
+        assert allow() == expected
+        settings = Settings.model_validate(yaml.safe_load(config.read_text()))
+        # The doctor row never reports the allowlist as empty.
+        with pytest.MonkeyPatch.context() as env:
+            for name, value in load_env_file(tmp_path / "env").items():
+                env.setenv(name, value)
+            passed, detail = _channels_check(settings, lambda: False).run()
+        assert passed and "empty allowlist" not in detail, detail
+
+
+@pytest.mark.parametrize("channel", ["telegram", "whatsapp"])
+@pytest.mark.parametrize(
+    ("allow", "expected"),
+    [("[12345]", ["12345"]), ("'12345'", None), ("null", None), ("['']", None)],
+)
+def test_rerun_handles_a_hand_edited_allowlist(
+    tmp_path: Any, channel: str, allow: str, expected: list[str] | None
+) -> None:
+    config = tmp_path / "leo.yaml"
+    original = f"channels:\n  policies:\n    {channel}:\n      allow: {allow}\n"
+    config.write_text(original)
+    result = _onboard_channel(tmp_path, channel, [])
+    if expected is None:
+        assert not result.ok and "needs an allowlist" in result.error
+        assert config.read_text() == original
+    else:
+        assert result.ok, result.error
+        data = yaml.safe_load(config.read_text())
+        assert data["channels"]["policies"][channel]["allow"] == expected

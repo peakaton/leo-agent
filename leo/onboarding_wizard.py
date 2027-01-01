@@ -572,10 +572,20 @@ def run_wizard(
         policies = channels_cfg.setdefault("policies", {})
         if not isinstance(policies, dict):
             raise ValueError("channels.policies must be a mapping")
-        if "telegram" in channels:
-            policies["telegram"] = {"mode": "allowlist", "allow": telegram_owners}
-        if "whatsapp" in channels:
-            policies["whatsapp"] = {"mode": "allowlist", "allow": whatsapp_owners}
+        for channel, supplied in (("telegram", telegram_owners), ("whatsapp", whatsapp_owners)):
+            if channel not in channels:
+                continue
+            # A re-run that names no owner keeps the existing allowlist. Hand-written
+            # YAML may hold numeric ids, so entries are read as strings.
+            existing = policies.get(channel)
+            kept = existing.get("allow") if isinstance(existing, dict) else None
+            owners = supplied or _owners(
+                [str(item) for item in kept if item is not None]
+                if isinstance(kept, list) else []
+            )
+            if not owners:
+                raise ValueError(f"{channel} needs an allowlist; pass --{channel}-owner")
+            policies[channel] = {"mode": "allowlist", "allow": owners}
 
         secrets = [value for value in (
             answers.api_key, answers.telegram_token, answers.whatsapp_token,
